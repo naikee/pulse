@@ -1,0 +1,1047 @@
+// ============================================================================
+// Pulse — Social Platform Database Schema
+// Provider: PostgreSQL · ORM: Prisma
+//
+// Design principles:
+//   - Normalized core with selective denormalized counters (Post.likeCount etc.)
+//     to avoid expensive COUNT(*) on hot reads. Counters are updated inside the
+//     same transaction as the write that mutates them.
+//   - Cursor pagination friendly: every list query has a composite index ordered
+//     on (parentId, createdAt DESC) or (createdAt DESC).
+//   - Polymorphic targets (Report, Notification) keep a `targetType`/`targetId`
+//     pair for generic lookup AND optional typed FKs for referential integrity.
+//   - Cascades: user-owned content cascades on user delete; content references
+//     (replyTo, quoteOf) use SetNull so replies survive their parent.
+//   - Full-text search is added via a generated `tsvector` column + GIN index
+//     in a hand-written migration (Postgres has no @@fulltext in Prisma).
+// ============================================================================
+
+generator client {
+  provider      = "prisma-client-js"
+  // Alpine (musl) runtime for the Docker image; "native" covers local dev.
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// AUTH — Better Auth core tables (kept minimal and compatible with the
+// Better Auth Prisma adapter). Additional profile data lives in `Profile`.
+// ----------------------------------------------------------------------------
+
+model User {
+  id               String    @id @default(cuid())
+  name             String?
+  email            String?   @unique
+  emailVerified    Boolean   @default(false)
+  image            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  role             String    @default("USER") // USER | MODERATOR | ADMIN
+  banned           Boolean   @default(false)
+  banReason        String?
+  banExpires       DateTime?
+  twoFactorEnabled Boolean   @default(false)
+
+  // Auth
+  sessions       Session[]
+  accounts       Account[]
+  authenticators Authenticator[]
+  twoFactor      TwoFactor?
+
+  // Profile & social graph
+  profile         Profile?
+  followsGiven    Follow[] @relation("Follower")
+  followsReceived Follow[] @relation("Following")
+  blocksGiven     Block[]  @relation("Blocker")
+  blocksReceived  Block[]  @relation("Blocked")
+  mutesGiven      Mute[]   @relation("Muter")
+  mutesReceived   Mute[]   @relation("Muted")
+
+  // Content
+  posts     Post[]
+  media     Media[]
+  likes     Like[]
+  reposts   Repost[]
+  bookmarks Bookmark[]
+  pollVotes PollVote[]
+
+  // Communities, lists
+  lists                List[]
+  listMemberships      ListMember[]
+  communityMemberships CommunityMember[]
+  communitiesOwned     Community[]
+  communityPins        CommunityPin[]
+
+  // Messaging
+  conversationMemberships ConversationMember[]
+  messages                Message[]            @relation("MessageSender")
+
+  // Notifications & engagement
+  notificationsReceived Notification[] @relation("NotificationRecipient")
+  notificationsActed    Notification[] @relation("NotificationActor")
+
+  // Moderation
+  reportsMade          Report[]              @relation("Reporter")
+  reportsModerated     Report[]              @relation("ReportModerator")
+  reportsAsTarget      Report[]              @relation("ReportedUser")
+  moderationActions    ModerationAction[]    @relation("ModerationAdmin")
+  moderationTargets    ModerationAction[]    @relation("ModerationTargetUser")
+  verificationRequests VerificationRequest[] @relation("VerificationRequestUser")
+  verificationReviews  VerificationRequest[] @relation("VerificationRequestReviewer")
+
+  // Premium
+  premiumSubscription PremiumSubscription?
+
+  // Analytics
+  profileViews    ProfileView[]
+  postImpressions PostImpression[]
+  auditLogs       AuditLog[]       @relation("AuditActor")
+  searchHistory   SearchHistory[]
+
+  @@index([role])
+  @@index([createdAt(sort: Desc)])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([providerId, accountId])
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(cuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([identifier, value])
+}
+
+// Passkeys / WebAuthn (optional auth plugin)
+model Authenticator {
+  id                   String   @id @default(cuid())
+  userId               String
+  credentialID         String   @unique
+  providerId           String
+  credentialPublicKey  String
+  counter              Int      @default(0)
+  credentialDeviceType String
+  credentialBackedUp   Boolean  @default(false)
+  transports           Json?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Better Auth two-factor (MFA) secrets
+model TwoFactor {
+  id                      String    @id @default(cuid())
+  userId                  String    @unique
+  secret                  String?
+  backupCodes             String?
+  verified                Boolean   @default(true)
+  failedVerificationCount Int       @default(0)
+  lockedUntil             DateTime?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+  user                    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// ----------------------------------------------------------------------------
+// PROFILE & SOCIAL GRAPH
+// ----------------------------------------------------------------------------
+
+model Profile {
+  id             String    @id @default(cuid())
+  userId         String    @unique
+  username       String    @unique
+  displayName    String
+  bio            String?   @db.VarChar(400)
+  website        String?   @db.VarChar(200)
+  location       String?   @db.VarChar(100)
+  birthday       DateTime?
+  avatarUrl      String?
+  bannerUrl      String?
+  isVerified     Boolean   @default(false) // granted via verification workflow / premium
+  isProtected    Boolean   @default(false) // private account (follow-approval)
+  followersCount Int       @default(0)
+  followingCount Int       @default(0)
+  postsCount     Int       @default(0)
+  likesCount     Int       @default(0)
+  createdAt      DateTime  @default(now()) // join date
+  updatedAt      DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  profileViews ProfileView[]
+
+  @@index([isVerified])
+  @@index([createdAt])
+}
+
+model Follow {
+  id          String   @id @default(cuid())
+  followerId  String
+  followingId String
+  createdAt   DateTime @default(now())
+
+  follower  User @relation("Follower", fields: [followerId], references: [id], onDelete: Cascade)
+  following User @relation("Following", fields: [followingId], references: [id], onDelete: Cascade)
+
+  @@unique([followerId, followingId])
+  @@index([followingId, createdAt(sort: Desc)])
+  @@index([followerId, createdAt(sort: Desc)])
+}
+
+model Block {
+  id        String   @id @default(cuid())
+  blockerId String
+  blockedId String
+  createdAt DateTime @default(now())
+
+  blocker User @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+}
+
+model Mute {
+  id        String    @id @default(cuid())
+  muterId   String
+  mutedId   String
+  expiresAt DateTime?
+  createdAt DateTime  @default(now())
+
+  muter User @relation("Muter", fields: [muterId], references: [id], onDelete: Cascade)
+  muted User @relation("Muted", fields: [mutedId], references: [id], onDelete: Cascade)
+
+  @@unique([muterId, mutedId])
+  @@index([mutedId])
+}
+
+// ----------------------------------------------------------------------------
+// POSTS & ENGAGEMENT
+// ----------------------------------------------------------------------------
+
+enum PostType {
+  TEXT
+  IMAGE
+  VIDEO
+  GIF
+  POLL
+}
+
+enum PostVisibility {
+  PUBLIC
+  FOLLOWERS
+  MENTIONED
+  UNLISTED
+}
+
+enum ReplyPrivacy {
+  EVERYONE
+  FOLLOWERS
+  MENTIONED
+}
+
+enum SensitiveType {
+  SENSITIVE
+  NSFW
+  SPOILER
+}
+
+model Post {
+  id            String         @id @default(cuid())
+  authorId      String
+  content       String?        @db.VarChar(5000)
+  type          PostType       @default(TEXT)
+  visibility    PostVisibility @default(PUBLIC)
+  replyPrivacy  ReplyPrivacy   @default(EVERYONE)
+  sensitiveType SensitiveType?
+
+  // Threads / replies / quotes (self relations)
+  replyToId     String?
+  replyTo       Post?   @relation("ReplyChain", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies       Post[]  @relation("ReplyChain")
+  quoteOfId     String?
+  quoteOf       Post?   @relation("QuoteChain", fields: [quoteOfId], references: [id], onDelete: SetNull)
+  quotes        Post[]  @relation("QuoteChain")
+  isThreadStart Boolean @default(false)
+
+  // Scheduling / drafts
+  isDraft      Boolean   @default(false)
+  scheduledFor DateTime?
+
+  // Pinning (one per author, enforced in app layer)
+  isPinned Boolean @default(false)
+
+  // Community scoping
+  communityId String?
+  community   Community? @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  // Denormalized engagement counters (transactional updates)
+  likeCount     Int @default(0)
+  repostCount   Int @default(0)
+  quoteCount    Int @default(0)
+  replyCount    Int @default(0)
+  bookmarkCount Int @default(0)
+  viewCount     Int @default(0)
+
+  language String?
+  metadata Json?
+
+  // Soft delete for moderation / user self-delete
+  deletedAt DateTime?
+  editedAt  DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  author             User               @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  media              Media[]
+  poll               PostPoll?
+  edits              PostEdit[]
+  likes              Like[]
+  reposts            Repost[]
+  bookmarks          Bookmark[]
+  hashtags           PostHashtag[]
+  notifications      Notification[]     @relation("NotificationPost")
+  replyNotifications Notification[]     @relation("NotificationReply")
+  communityPins      CommunityPin[]
+  impressions        PostImpression[]
+  dailyStats         DailyPostStat[]
+  reports            Report[]           @relation("ReportPost")
+  moderationActions  ModerationAction[] @relation("ModerationTargetPost")
+
+  @@index([authorId, createdAt(sort: Desc)])
+  @@index([authorId, isDraft, scheduledFor])
+  @@index([createdAt(sort: Desc)])
+  @@index([replyToId, createdAt(sort: Asc)])
+  @@index([quoteOfId])
+  @@index([communityId, createdAt(sort: Desc)])
+  @@index([visibility, createdAt(sort: Desc)])
+  @@index([scheduledFor])
+  @@index([type, createdAt(sort: Desc)])
+  @@index([deletedAt])
+}
+
+// Edit history — immutable snapshots of content before each edit
+model PostEdit {
+  id       String   @id @default(cuid())
+  postId   String
+  content  String
+  media    Json? // snapshot of media metadata
+  editedAt DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@index([postId, editedAt(sort: Desc)])
+}
+
+enum MediaType {
+  IMAGE
+  VIDEO
+  GIF
+}
+
+model Media {
+  id           String    @id @default(cuid())
+  uploaderId   String
+  postId       String?
+  messageId    String?
+  key          String // S3 object key
+  url          String
+  thumbnailUrl String?
+  blurDataUrl  String?
+  type         MediaType
+  mimeType     String
+  size         Int // bytes
+  width        Int?
+  height       Int?
+  duration     Int? // seconds (video/gif)
+  alt          String?
+  createdAt    DateTime  @default(now())
+
+  uploader User     @relation(fields: [uploaderId], references: [id], onDelete: Cascade)
+  post     Post?    @relation(fields: [postId], references: [id], onDelete: SetNull)
+  message  Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([postId])
+  @@index([messageId])
+  @@index([uploaderId, createdAt(sort: Desc)])
+}
+
+// Polls
+model PostPoll {
+  id             String    @id @default(cuid())
+  postId         String    @unique
+  multipleChoice Boolean   @default(false)
+  endsAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  post    Post         @relation(fields: [postId], references: [id], onDelete: Cascade)
+  options PollOption[]
+  votes   PollVote[]
+
+  @@index([endsAt])
+}
+
+model PollOption {
+  id       String @id @default(cuid())
+  pollId   String
+  text     String @db.VarChar(140)
+  votes    Int    @default(0)
+  position Int    @default(0)
+
+  poll      PostPoll   @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  pollVotes PollVote[]
+
+  @@index([pollId])
+}
+
+model PollVote {
+  id        String   @id @default(cuid())
+  pollId    String
+  optionId  String
+  userId    String
+  createdAt DateTime @default(now())
+
+  poll   PostPoll   @relation(fields: [pollId], references: [id], onDelete: Cascade)
+  option PollOption @relation(fields: [optionId], references: [id], onDelete: Cascade)
+  user   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([pollId, userId])
+  @@index([optionId])
+}
+
+model Like {
+  id        String   @id @default(cuid())
+  userId    String
+  postId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, postId])
+  @@index([postId, createdAt(sort: Desc)])
+}
+
+model Repost {
+  id        String   @id @default(cuid())
+  userId    String
+  postId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, postId])
+  @@index([postId, createdAt(sort: Desc)])
+}
+
+model Bookmark {
+  id        String   @id @default(cuid())
+  userId    String
+  postId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, postId])
+  @@index([postId])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+// Hashtags
+model Hashtag {
+  id         String   @id @default(cuid())
+  name       String   @unique // lowercase, no '#'
+  postCount  Int      @default(0)
+  lastUsedAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  posts PostHashtag[]
+
+  @@index([postCount(sort: Desc)])
+}
+
+model PostHashtag {
+  id        String   @id @default(cuid())
+  postId    String
+  hashtagId String
+  createdAt DateTime @default(now())
+
+  post    Post    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  hashtag Hashtag @relation(fields: [hashtagId], references: [id], onDelete: Cascade)
+
+  @@unique([postId, hashtagId])
+  @@index([hashtagId, createdAt(sort: Desc)])
+}
+
+// ----------------------------------------------------------------------------
+// LISTS
+// ----------------------------------------------------------------------------
+
+model List {
+  id          String   @id @default(cuid())
+  ownerId     String
+  name        String   @db.VarChar(100)
+  description String?  @db.VarChar(300)
+  isPrivate   Boolean  @default(false)
+  memberCount Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  owner   User         @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  members ListMember[]
+
+  @@index([ownerId])
+}
+
+model ListMember {
+  id        String   @id @default(cuid())
+  listId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  list List @relation(fields: [listId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([listId, userId])
+  @@index([userId])
+}
+
+// ----------------------------------------------------------------------------
+// COMMUNITIES
+// ----------------------------------------------------------------------------
+
+enum CommunityVisibility {
+  PUBLIC
+  PRIVATE // join approval required
+  HIDDEN // invite only
+}
+
+enum CommunityMemberRole {
+  MEMBER
+  MODERATOR
+  ADMIN
+}
+
+model Community {
+  id          String              @id @default(cuid())
+  name        String              @db.VarChar(100)
+  slug        String              @unique
+  description String?             @db.VarChar(500)
+  avatarUrl   String?
+  bannerUrl   String?
+  visibility  CommunityVisibility @default(PUBLIC)
+  memberCount Int                 @default(0)
+  postCount   Int                 @default(0)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  ownerId String
+  owner   User   @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  members       CommunityMember[]
+  rules         CommunityRule[]
+  pinnedPosts   CommunityPin[]
+  posts         Post[]
+  notifications Notification[]    @relation("NotificationCommunity")
+  reports       Report[]          @relation("ReportCommunity")
+
+  @@index([visibility, createdAt(sort: Desc)])
+}
+
+model CommunityMember {
+  id          String              @id @default(cuid())
+  communityId String
+  userId      String
+  role        CommunityMemberRole @default(MEMBER)
+  isMuted     Boolean             @default(false)
+  joinedAt    DateTime            @default(now())
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([communityId, userId])
+  @@index([userId])
+}
+
+model CommunityRule {
+  id          String @id @default(cuid())
+  communityId String
+  text        String @db.VarChar(300)
+  position    Int    @default(0)
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  @@index([communityId])
+}
+
+model CommunityPin {
+  id          String   @id @default(cuid())
+  communityId String
+  postId      String
+  pinnedById  String
+  createdAt   DateTime @default(now())
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  post      Post      @relation(fields: [postId], references: [id], onDelete: Cascade)
+  pinnedBy  User      @relation(fields: [pinnedById], references: [id], onDelete: Cascade)
+
+  @@unique([communityId, postId])
+}
+
+// ----------------------------------------------------------------------------
+// MESSAGING
+// ----------------------------------------------------------------------------
+
+enum ConversationType {
+  DIRECT
+  GROUP
+}
+
+enum ConversationMemberRole {
+  MEMBER
+  ADMIN
+}
+
+model Conversation {
+  id            String           @id @default(cuid())
+  type          ConversationType @default(DIRECT)
+  title         String? // group name
+  avatarUrl     String?
+  lastMessageAt DateTime         @default(now())
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  members       ConversationMember[]
+  messages      Message[]
+  notifications Notification[]       @relation("NotificationConversation")
+
+  @@index([lastMessageAt(sort: Desc)])
+}
+
+model ConversationMember {
+  id             String                 @id @default(cuid())
+  conversationId String
+  userId         String
+  role           ConversationMemberRole @default(MEMBER)
+  lastReadAt     DateTime               @default(now())
+  muted          Boolean                @default(false)
+  joinedAt       DateTime               @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, userId])
+  @@index([userId, lastReadAt(sort: Desc)])
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  VIDEO
+  AUDIO
+}
+
+model Message {
+  id             String      @id @default(cuid())
+  conversationId String
+  senderId       String
+  type           MessageType @default(TEXT)
+  content        String?     @db.VarChar(4000)
+  replyToId      String?
+  replyTo        Message?    @relation("MessageReply", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies        Message[]   @relation("MessageReply")
+  editedAt       DateTime?
+  deletedAt      DateTime?
+  createdAt      DateTime    @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation("MessageSender", fields: [senderId], references: [id], onDelete: Cascade)
+  media        Media[]
+  reports      Report[]     @relation("ReportMessage")
+
+  @@index([conversationId, createdAt(sort: Desc)])
+  @@index([senderId, createdAt(sort: Desc)])
+}
+
+// ----------------------------------------------------------------------------
+// NOTIFICATIONS
+// ----------------------------------------------------------------------------
+
+enum NotificationType {
+  LIKE
+  REPLY
+  MENTION
+  REPOST
+  QUOTE
+  FOLLOW
+  BOOKMARK
+  MESSAGE
+  VERIFICATION
+  COMMUNITY
+  PREMIUM
+  SYSTEM
+}
+
+model Notification {
+  id             String           @id @default(cuid())
+  userId         String // recipient
+  actorId        String?
+  type           NotificationType
+  postId         String?
+  replyId        String?
+  communityId    String?
+  conversationId String?
+  readAt         DateTime?
+  createdAt      DateTime         @default(now())
+
+  recipient    User          @relation("NotificationRecipient", fields: [userId], references: [id], onDelete: Cascade)
+  actor        User?         @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
+  post         Post?         @relation("NotificationPost", fields: [postId], references: [id], onDelete: Cascade)
+  reply        Post?         @relation("NotificationReply", fields: [replyId], references: [id], onDelete: Cascade)
+  community    Community?    @relation("NotificationCommunity", fields: [communityId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation("NotificationConversation", fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, readAt])
+  @@index([actorId])
+  @@index([postId])
+}
+
+// ----------------------------------------------------------------------------
+// MODERATION & REPORTS
+// ----------------------------------------------------------------------------
+
+enum ReportTargetType {
+  POST
+  USER
+  PROFILE
+  COMMUNITY
+  MESSAGE
+}
+
+enum ReportReason {
+  SPAM
+  HARASSMENT
+  HATE_SPEECH
+  NUDITY
+  VIOLENCE
+  ILLEGAL
+  COPYRIGHT
+  MISINFORMATION
+  SELF_HARM
+  OTHER
+}
+
+enum ReportStatus {
+  PENDING
+  REVIEWING
+  ACTIONED
+  DISMISSED
+}
+
+model Report {
+  id             String           @id @default(cuid())
+  reporterId     String?
+  targetType     ReportTargetType
+  targetId       String // polymorphic id (post/user/community/message id) for generic lookup
+  reason         ReportReason
+  details        String?          @db.VarChar(1000)
+  status         ReportStatus     @default(PENDING)
+  moderatedById  String?
+  moderationNote String?
+  createdAt      DateTime         @default(now())
+  resolvedAt     DateTime?
+
+  // Typed FKs for referential integrity; nullable so a report survives target
+  // deletion (targetId is preserved for audit/history).
+  postId         String?
+  reportedUserId String?
+  communityId    String?
+  messageId      String?
+
+  reporter     User?      @relation("Reporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  moderator    User?      @relation("ReportModerator", fields: [moderatedById], references: [id], onDelete: SetNull)
+  post         Post?      @relation("ReportPost", fields: [postId], references: [id], onDelete: SetNull)
+  reportedUser User?      @relation("ReportedUser", fields: [reportedUserId], references: [id], onDelete: SetNull)
+  community    Community? @relation("ReportCommunity", fields: [communityId], references: [id], onDelete: SetNull)
+  message      Message?   @relation("ReportMessage", fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+  @@index([reporterId])
+  @@index([postId])
+  @@index([reportedUserId])
+}
+
+enum ModerationActionType {
+  WARN
+  MUTE
+  BLOCK
+  SUSPEND
+  DELETE_POST
+  HIDE_POST
+  REMOVE_VERIFICATION
+  RESTRICT
+}
+
+model ModerationAction {
+  id           String               @id @default(cuid())
+  adminId      String?
+  targetUserId String?
+  targetPostId String?
+  actionType   ModerationActionType
+  reason       String?              @db.VarChar(1000)
+  durationDays Int?
+  createdAt    DateTime             @default(now())
+
+  admin      User? @relation("ModerationAdmin", fields: [adminId], references: [id], onDelete: SetNull)
+  targetUser User? @relation("ModerationTargetUser", fields: [targetUserId], references: [id], onDelete: SetNull)
+  targetPost Post? @relation("ModerationTargetPost", fields: [targetPostId], references: [id], onDelete: SetNull)
+
+  @@index([targetUserId, createdAt(sort: Desc)])
+  @@index([targetPostId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+}
+
+// ----------------------------------------------------------------------------
+// VERIFICATION
+// ----------------------------------------------------------------------------
+
+enum VerificationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  REVOKED
+}
+
+model VerificationRequest {
+  id           String             @id @default(cuid())
+  userId       String
+  status       VerificationStatus @default(PENDING)
+  category     String? // e.g. "influencer", "business", "public_figure"
+  evidenceUrl  String?
+  bio          String?            @db.VarChar(400)
+  adminNote    String?
+  reviewedById String?
+  submittedAt  DateTime           @default(now())
+  reviewedAt   DateTime?
+
+  user     User  @relation("VerificationRequestUser", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer User? @relation("VerificationRequestReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status, submittedAt(sort: Desc)])
+  @@index([userId])
+}
+
+// ----------------------------------------------------------------------------
+// PREMIUM SUBSCRIPTIONS (Stripe)
+// ----------------------------------------------------------------------------
+
+enum PremiumTier {
+  PREMIUM
+  PREMIUM_PLUS
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  UNPAID
+  INCOMPLETE
+}
+
+model PremiumSubscription {
+  id                   String             @id @default(cuid())
+  userId               String             @unique
+  tier                 PremiumTier        @default(PREMIUM)
+  status               SubscriptionStatus @default(ACTIVE)
+  stripeCustomerId     String?            @unique
+  stripeSubscriptionId String?            @unique
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([currentPeriodEnd])
+}
+
+// Stripe webhook events (idempotency + audit)
+model PaymentEvent {
+  id            String   @id @default(cuid())
+  stripeEventId String   @unique
+  type          String
+  data          Json?
+  processedAt   DateTime @default(now())
+
+  @@index([type])
+}
+
+// ----------------------------------------------------------------------------
+// ANALYTICS
+// ----------------------------------------------------------------------------
+
+model ProfileView {
+  id        String   @id @default(cuid())
+  profileId String
+  viewerId  String? // null when logged-out
+  createdAt DateTime @default(now())
+
+  profile Profile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  viewer  User?   @relation(fields: [viewerId], references: [id], onDelete: SetNull)
+
+  @@index([profileId, createdAt(sort: Desc)])
+  @@index([createdAt])
+}
+
+model PostImpression {
+  id        String   @id @default(cuid())
+  postId    String
+  userId    String?
+  ipHash    String?
+  createdAt DateTime @default(now())
+
+  post   Post  @relation(fields: [postId], references: [id], onDelete: Cascade)
+  viewer User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([postId, createdAt(sort: Desc)])
+  @@index([createdAt])
+}
+
+// Daily platform-wide rollup (admin analytics)
+model DailyStat {
+  id           String   @id @default(cuid())
+  date         DateTime @unique @db.Date
+  dau          Int      @default(0)
+  newUsers     Int      @default(0)
+  newPosts     Int      @default(0)
+  likes        Int      @default(0)
+  reposts      Int      @default(0)
+  replies      Int      @default(0)
+  newMessages  Int      @default(0)
+  revenueCents Int      @default(0)
+  reports      Int      @default(0)
+  createdAt    DateTime @default(now())
+}
+
+// Per-post daily rollup (content analytics)
+model DailyPostStat {
+  id            String   @id @default(cuid())
+  date          DateTime @db.Date
+  postId        String
+  views         Int      @default(0)
+  likes         Int      @default(0)
+  reposts       Int      @default(0)
+  replies       Int      @default(0)
+  profileClicks Int      @default(0)
+  linkClicks    Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@unique([date, postId])
+  @@index([postId])
+}
+
+// ----------------------------------------------------------------------------
+// SYSTEM
+// ----------------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  action     String // e.g. "user.suspend", "post.delete", "verification.approve"
+  entityType String?
+  entityId   String?
+  metadata   Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt(sort: Desc)])
+  @@index([actorId])
+  @@index([entityType, entityId])
+}
+
+model SearchHistory {
+  id        String   @id @default(cuid())
+  userId    String
+  query     String   @db.VarChar(200)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+model TrendingTopic {
+  id           String   @id @default(cuid())
+  topic        String
+  category     String? // hashtag | topic | user
+  slug         String?
+  country      String? // ISO-3166 for geographic relevance
+  score        Float    @default(0)
+  snapshotDate DateTime @default(now())
+  createdAt    DateTime @default(now())
+
+  @@index([snapshotDate, score(sort: Desc)])
+  @@index([country, snapshotDate])
+}
+
+model FeatureFlag {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  enabled     Boolean  @default(false)
+  description String?
+  updatedAt   DateTime @updatedAt
+  createdAt   DateTime @default(now())
+}
